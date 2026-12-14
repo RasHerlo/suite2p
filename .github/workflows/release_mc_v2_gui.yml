@@ -1,0 +1,64 @@
+name: Build and release MC_v2_GUI
+
+# Triggered by pushing a tag that starts with "MC_v2_GUI" (e.g. MC_v2_GUI-1.0).
+# Deliberately NOT a v* tag (upstream PyPI deploy in test_and_deploy.yml) and not
+# Simple_MC_GUI* (the single-channel motion-correction app).
+on:
+  push:
+    tags: ["MC_v2_GUI*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy numba tifffile matplotlib pyinstaller
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Build app
+        shell: pwsh
+        run: .\apps\mc_v2\build_exe.ps1
+
+      - name: Smoke test built exe (headless)
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          python apps\mc_v2\make_test_session.py smoke
+          $p = Start-Process -Wait -PassThru apps\mc_v2\dist\Suite2pMcV2\Suite2pMcV2.exe -ArgumentList '--cli','smoke','--chanA','neuron','--chanB','astrocyte'
+          Get-Content smoke\mc_v2_cli_log.txt
+          if ($p.ExitCode -ne 0) { throw "Smoke test failed (exit $($p.ExitCode))" }
+          foreach ($L in 'A','B') {
+            if (-not (Test-Path "smoke\session01\DATA\Chan$L\suite2p_temp\plane0\data.bin")) { throw "Smoke test failed: no Chan$L data.bin" }
+          }
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          Copy-Item apps\mc_v2\README.md apps\mc_v2\dist\Suite2pMcV2\README.txt
+          Compress-Archive -Path apps\mc_v2\dist\Suite2pMcV2 -DestinationPath Suite2pMcV2-win64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MC_v2_GUI-windows
+          path: Suite2pMcV2-win64.zip
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/MC_v2_GUI')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: Suite2pMcV2-win64.zip
+          body_path: apps/mc_v2/README.md
+          generate_release_notes: true

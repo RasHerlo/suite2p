@@ -75,4 +75,9 @@ models/*
 # motion-correction app build
 apps/motion_correction/dist/
 apps/motion_correction/*.spec
+# mc_v2 and segmentation app builds
+apps/mc_v2/dist/
+apps/mc_v2/*.spec
+apps/segmentation/dist/
+apps/segmentation/*.spec
 apps/motion_correction/*.zip
