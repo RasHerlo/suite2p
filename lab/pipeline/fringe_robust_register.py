@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -402,7 +403,8 @@ def _save_roi_guide(out_dir, share_mean, indep_mean, letter, align_letter):
 
 
 def run_independent_nonalign(
-    tif_path, out_dir, share_offsets, cfg, letter, align_letter, overwrite=False
+    tif_path, out_dir, share_offsets, cfg, letter, align_letter, overwrite=False,
+    n_frames=None,
 ):
     """Estimate the non-align PMT on its own; keep meanImg as an ROI guide."""
     out_dir = Path(out_dir)
@@ -427,6 +429,7 @@ def run_independent_nonalign(
             channel_letter=letter,
             cfg=cfg_ind,
             offsets=None,
+            n_frames=n_frames,
         )
     share_ops = np.load(out_dir / "ops.npy", allow_pickle=True).item()
     share_mean = np.asarray(share_ops["meanImg"])
@@ -453,15 +456,44 @@ def run_independent_nonalign(
     return stats
 
 
+def _defringe_search_dirs(folder, names, cfg):
+    """Chan subfolders that may hold a delivered defringe TIFF.
+
+    Template ``*_defringed_v4.tif`` looks in ``defringe_v4/`` and
+    ``defringed_v4/`` first. Explicit ``defringed_subdir`` still wins.
+    Then the Chan folder itself (legacy Haj Grant v22).
+    """
+    folder = Path(folder)
+    ordered = []
+
+    def add(path):
+        path = Path(path)
+        if path not in ordered:
+            ordered.append(path)
+
+    explicit = cfg.get("defringed_subdir")
+    if explicit:
+        add(folder / explicit)
+    for name in names:
+        match = re.search(r"defringed_(v\d+)", str(name), re.I)
+        if match:
+            ver = match.group(1)
+            add(folder / f"defringe_{ver}")
+            add(folder / f"defringed_{ver}")
+    add(folder / DEFRINGED_V22_SUBDIR)
+    add(folder)
+    return ordered
+
+
 def find_input_tiff(folder, cfg, letter=None):
     """Return the delivered stack in a ChanA/B folder.
 
-    Prefers ``<ChanX>/defringed_v22/<template>`` (2026-08-26+ defringe
-    layout), then the TIFF directly in ``<ChanX>/`` (legacy sessions).
+    Prefers ``<ChanX>/defringe_<ver>/`` or ``defringed_<ver>/`` matching
+    the TIFF name, then the TIFF directly in ``<ChanX>/``.
     """
     folder = Path(folder)
     letter = letter or channel_letter_from_path(folder)
-    template = cfg.get("input_tiff_template") or "Chan{letter}_stk_defringed_v22.tif"
+    template = cfg.get("input_tiff_template") or "Chan{letter}_stk_defringed_v4.tif"
     names = []
     if letter in ("A", "B"):
         names.append(template.format(letter=letter, Letter=letter))
@@ -471,13 +503,8 @@ def find_input_tiff(folder, cfg, letter=None):
             extra_s = extra_s.format(letter=letter, Letter=letter)
         if extra_s not in names:
             names.append(extra_s)
-    subdir = cfg.get("defringed_subdir", DEFRINGED_V22_SUBDIR)
-    search_dirs = []
-    if subdir:
-        search_dirs.append(folder / subdir)
-    search_dirs.append(folder)
     for name in names:
-        for base in search_dirs:
+        for base in _defringe_search_dirs(folder, names, cfg):
             path = base / name
             if path.exists():
                 return path
@@ -493,13 +520,15 @@ def _offsets_from_dir(out):
     return d
 
 
-def process_tiff(tif_path, output_dir=None, channel_letter=None, cfg=None, offsets=None):
+def process_tiff(tif_path, output_dir=None, channel_letter=None, cfg=None, offsets=None, n_frames=None):
     cfg = cfg or deepcopy(REGISTRATION)
     tif_path = Path(tif_path)
     channel_letter = channel_letter or channel_letter_from_path(tif_path) or cfg.get("align_channel", "A")
     output_dir = Path(output_dir or (tif_path.parent / cfg.get("output_folder", "suite2p_cellreg")))
     print(f"\n  {tif_path}  channel={channel_letter}")
     mov = imread(str(tif_path), is_ome=False)
+    if n_frames is not None and getattr(mov, "ndim", 0) >= 3:
+        mov = mov[:int(n_frames)]
     return estimate_and_apply(mov, channel_letter, output_dir, cfg, offsets=offsets)
 
 

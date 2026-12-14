@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Collected share-align MC + locked temporal/anatomical extraction.
+"""Collected mc_v2 registration plus locked temporal/anatomical extraction.
 
-Walk a ThorImage tree. Inputs are ``ChanA/B_stk_defringed_v22.tif`` under
-``DATA/ChanA|B/defringed_v22/`` (defringe repo owns that suffix). Older
-sessions may still have the TIFF directly in ``DATA/ChanA|B/``.
+Walk a ThorImage tree. Inputs are ``ChanA/B_stk_defringed_v4.tif`` and
+``per_frame.csv`` under ``DATA/ChanA|B/defringe_v4/``.
 
-Outputs stay in the Chan folders (not inside ``defringed_v22/``) so
+Both channels are estimated. Both movies then use the neuron channel's
+shift, except on frames where the estimates disagree and the neuron
+channel's ``removed_rms`` is clearly worse. Those frames use the other
+channel's shift for both movies.
+
+Outputs stay in the Chan folders (not inside ``defringe_v4/``) so
 s2p_Trace_Curation can open both arms and write its pickle beside them::
 
     DATA/ChanA/
-      defringed_v22/ChanA_stk_defringed_v22.tif
+      defringe_v4/ChanA_stk_defringed_v4.tif
       MeanImg.png
       suite2p_temp/plane0/   temporal ROIs + F/Fneu
       suite2p_anat/plane0/   anatomical ROIs + F/Fneu
     DATA/ChanB/              same + independent_meanImg.png (fringe guide)
 
-``data.bin`` is written once (share-aligned) under ``suite2p_temp`` and
-hardlinked into ``suite2p_anat``. OASIS off. fs / µm/px from Experiment.xml.
+``data.bin`` is written once under ``suite2p_temp`` and hardlinked into
+``suite2p_anat``. OASIS off. fs / µm/px from Experiment.xml.
 
     python lab/pipeline/run_collected.py --gui
     python lab/pipeline/run_collected.py --root PATH
@@ -26,10 +30,7 @@ hardlinked into ``suite2p_anat``. OASIS off. fs / µm/px from Experiment.xml.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import sys
-from copy import deepcopy
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -38,47 +39,34 @@ from tifffile import TiffFile
 
 from lab.configs.defaults import (
     DEFAULT_INPUT_TIFF_TEMPLATE,
-    REGISTRATION,
-    SEG_EVAL,
     SENSOR_TO_CELL_TYPE,
     acquisition_from_xml,
     apply_microscope_to_registration,
-    apply_s2p_ops,
-    apply_seg_eval_ops,
     mapping_from_emission,
     microscope_for_path,
     pmt_colors,
     pmt_roles,
 )
+from lab.pipeline.collected_mc import (
+    COLLECTED_FOLDERS,
+    LETTERS,
+    chan_dir,
+    collected_plane,
+    mc_cfg,
+    mc_v2_already_done as _mc_v2_already_done,
+    per_frame_csv,
+    run_mc_v2,
+)
+from lab.pipeline.collected_seg import (
+    METHODS,
+    clone_plane,
+    run_seg_arm,
+    run_seg_session,
+    write_manifest,
+)
 from lab.pipeline.compare_mc_channels import compare
-from lab.pipeline.fringe_robust_register import find_input_tiff, process_tree
-from lab.pipeline.run_seg_eval import plane0_is_complete
-from lab.pipeline.run_tau_sweep_level3b_chanb import write_empty_plane
-from suite2p import default_ops
-from suite2p.run_s2p import run_s2p
-
-LETTERS = ("A", "B")
-METHODS = tuple(SEG_EVAL["methods"])
-COLLECTED_FOLDERS = SEG_EVAL["collected_folders"]
-
-
-def _hardlink_or_copy(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() or dst.is_symlink():
-        dst.unlink()
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copy2(src, dst)
-
-
-def chan_dir(data: Path, letter: str) -> Path:
-    return Path(data) / f"Chan{letter}"
-
-
-def collected_plane(data: Path, letter: str, method: str) -> Path:
-    folder = COLLECTED_FOLDERS[method]
-    return chan_dir(data, letter) / folder / "plane0"
+from lab.pipeline.fringe_robust_register import find_input_tiff
+from lab.pipeline.mc_v2 import load_removed_rms
 
 
 def tiff_nframes(path: Path) -> int | None:
@@ -116,9 +104,32 @@ def tiff_for(session: Path, letter: str, template: str) -> Path | None:
 
 def is_session(folder: Path, template: str) -> bool:
     folder = Path(folder)
-    if not (folder / "Experiment.xml").is_file():
+    try:
+        if not (folder / "Experiment.xml").is_file():
+            return False
+        return all(tiff_for(folder, L, template) for L in LETTERS)
+    except OSError as exc:
+        print(f"  unreadable session {folder}: {exc}")
         return False
-    return all(tiff_for(folder, L, template) for L in LETTERS)
+
+
+def _session_dirs(root: Path) -> list[Path]:
+    """Session folders that contain Experiment.xml.
+
+    A directory that Windows cannot read is logged and skipped. One bad
+    folder must not stop the rest of the mouse.
+    """
+    import os
+
+    found = []
+
+    def onerror(err: OSError) -> None:
+        print(f"  unreadable directory: {err}")
+
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=onerror):
+        if "Experiment.xml" in filenames:
+            found.append(Path(dirpath))
+    return found
 
 
 def discover_sessions(root: Path, template: str) -> list[Path]:
@@ -126,8 +137,7 @@ def discover_sessions(root: Path, template: str) -> list[Path]:
     if is_session(root, template):
         return [root]
     found = []
-    for xml in root.rglob("Experiment.xml"):
-        session = xml.parent
+    for session in _session_dirs(root):
         if "mc_runs" in session.parts:
             continue
         if is_session(session, template):
@@ -160,20 +170,19 @@ def infer_cell_type(sensor: str, fallback: str) -> str:
     return SENSOR_TO_CELL_TYPE.get(sensor, fallback)
 
 
-def mc_cfg(template: str, mapping: dict, write_registered_tif: bool = False):
-    cfg = deepcopy(REGISTRATION)
-    cfg["share_shifts_across_channels"] = True
-    cfg["write_registered_tif"] = bool(write_registered_tif)
-    cfg["write_data_bin"] = True
-    cfg["input_tiff_template"] = template
-    cfg["input_tiff_names"] = ()
-    cfg["channel_cell_types"] = mapping
-    cfg["bin_save_folder"] = COLLECTED_FOLDERS["temporal"]
-    return cfg
+def _run_mc_v2(data: Path, info: dict, cfg: dict, overwrite: bool) -> None:
+    tifs = {letter: Path(info["tiffs"][letter]) for letter in LETTERS}
+    rms = {}
+    for letter in LETTERS:
+        csv_path = per_frame_csv(tifs[letter])
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"mc_v2 needs {csv_path}")
+        rms[letter] = load_removed_rms(csv_path)
+    run_mc_v2(data, tifs, cfg, overwrite, use_nframes=info.get("use_nframes"), rms=rms)
 
 
 def inspect_session(session: Path, template: str, mapping: dict,
-                    min_nframes: int = 500) -> dict:
+                    min_nframes: int = 500, accept_one_extra_chanb: bool = False) -> dict:
     session = Path(session)
     rec = {
         "session": str(session),
@@ -194,9 +203,15 @@ def inspect_session(session: Path, template: str, mapping: dict,
         return rec
     na, nb = rec["nframes"]["A"], rec["nframes"]["B"]
     if na is None or nb is None or na != nb:
-        rec["status"] = "skip"
-        rec["reason"] = f"unequal nframes A={na} B={nb} (assemble/preview?)"
-        return rec
+        if accept_one_extra_chanb and na is not None and nb is not None and nb == na + 1:
+            rec["nframes_on_disk"] = {"A": na, "B": nb}
+            rec["use_nframes"] = int(na)
+            rec["nframes"]["B"] = int(na)
+            nb = int(na)
+        else:
+            rec["status"] = "skip"
+            rec["reason"] = f"unequal nframes A={na} B={nb} (assemble/preview?)"
+            return rec
     if min_nframes and min(na, nb) < int(min_nframes):
         rec["status"] = "skip"
         rec["reason"] = f"nframes {na} < min_nframes {min_nframes}"
@@ -213,8 +228,11 @@ def inspect_session(session: Path, template: str, mapping: dict,
 
 def run_mc_session(session: Path, template: str, mapping: dict,
                    overwrite: bool, write_registered_tif: bool = False,
-                   min_nframes: int = 500) -> dict:
-    info = inspect_session(session, template, mapping, min_nframes=min_nframes)
+                   min_nframes: int = 500, accept_one_extra_chanb: bool = False) -> dict:
+    info = inspect_session(
+        session, template, mapping, min_nframes=min_nframes,
+        accept_one_extra_chanb=accept_one_extra_chanb,
+    )
     if info["status"] != "ok":
         return info
     data = data_root(session)
@@ -231,19 +249,21 @@ def run_mc_session(session: Path, template: str, mapping: dict,
         "acquisition": info["acquisition"],
         "cell_type_by_channel": mapping,
         "align_channel": cfg.get("align_channel"),
-        "protocol": "share-align on neuron PMT; independent non-align mean is a fringe guide",
+        "protocol": (
+            "mc_v2: neuron shift on both movies, except frames where the "
+            "estimates disagree and the neuron removed_rms is clearly worse"
+        ),
         "suite2p_temp": COLLECTED_FOLDERS["temporal"],
         "suite2p_anat": COLLECTED_FOLDERS["cyto3"],
     }
     (data / "SOURCE.json").write_text(json.dumps(source, indent=2, default=str), encoding="utf-8")
     print(f"\n######## MC {session.name} -> {data} ########")
-    process_tree(
-        data,
-        cfg,
-        share_shifts=True,
-        overwrite=overwrite,
-        output_root=data,
-    )
+    if not overwrite and _mc_v2_already_done(data):
+        print("  skip existing mc_v2 data.bin")
+        info["mc_wrote"] = False
+    else:
+        _run_mc_v2(data, info, cfg, overwrite)
+        info["mc_wrote"] = True
     a_bin = collected_plane(data, "A", "temporal") / "data.bin"
     b_bin = collected_plane(data, "B", "temporal") / "data.bin"
     if not a_bin.exists() or not b_bin.exists():
@@ -263,116 +283,6 @@ def run_mc_session(session: Path, template: str, mapping: dict,
     return info
 
 
-def clone_plane(src_plane: Path, dest_plane: Path) -> Path:
-    dest_plane.mkdir(parents=True, exist_ok=True)
-    _hardlink_or_copy(src_plane / "data.bin", dest_plane / "data.bin")
-    shutil.copy2(src_plane / "ops.npy", dest_plane / "ops.npy")
-    for name in ("stat.npy", "F.npy", "Fneu.npy", "iscell.npy", "spks.npy"):
-        leftover = dest_plane / name
-        if leftover.exists():
-            leftover.unlink()
-    return dest_plane
-
-
-def run_seg_arm(data: Path, letter: str, method: str, mapping: dict,
-                overwrite: bool) -> Path:
-    src = collected_plane(data, letter, "temporal")
-    plane = collected_plane(data, letter, method)
-    save_folder = COLLECTED_FOLDERS[method]
-    chan = chan_dir(data, letter)
-    if not (src / "data.bin").exists():
-        raise FileNotFoundError(f"missing {src / 'data.bin'}")
-    if plane0_is_complete(plane) and not overwrite:
-        print(f"  skip complete {plane}")
-        return plane
-    print(f"\n======== {data.parent.name} Chan{letter} {method} -> {save_folder} ========")
-    if plane != src:
-        clone_plane(src, plane)
-    ops = apply_s2p_ops(default_ops(), tif_path=None, output_dir=chan, start=src)
-    ops["channel_cell_types"] = mapping
-    apply_seg_eval_ops(
-        ops,
-        method=method,
-        channel_letter=letter,
-        computer=ops.get("computer"),
-        start=src,
-        channel_cell_types=mapping,
-    )
-    ops["do_registration"] = 0
-    ops["roidetect"] = True
-    ops["spikedetect"] = False
-    ops["save_path0"] = str(chan)
-    ops["save_folder"] = save_folder
-    ops["fast_disk"] = str(chan)
-    try:
-        run_s2p(
-            ops=ops,
-            db={
-                "save_path0": str(chan),
-                "save_folder": save_folder,
-                "fast_disk": str(chan),
-                "data_path": [str(src)],
-            },
-        )
-    except ValueError as exc:
-        if "no ROIs were found" not in str(exc):
-            raise
-        print("  detect found 0 ROIs")
-        write_empty_plane(plane)
-    missing = [n for n in SEG_EVAL["plane0_required"] if not (plane / n).exists()]
-    if missing:
-        raise FileNotFoundError(f"{plane} missing {missing}")
-    print(f"  s2p_Trace_Curation opens {plane.parent}; pickle in {chan}")
-    return plane
-
-
-def write_manifest(data: Path, mapping: dict) -> Path:
-    non_align = "B"
-    src = data / "SOURCE.json"
-    if src.exists():
-        align = json.loads(src.read_text(encoding="utf-8")).get("align_channel", "A")
-        non_align = "B" if align == "A" else "A"
-    man = {
-        "data": str(data),
-        "cell_type_by_channel": mapping,
-        "mc": {
-            "A": str(chan_dir(data, "A")),
-            "B": str(chan_dir(data, "B")),
-            "compare_AB": str(data / "compare_AB.png"),
-            "independent_guide": str(chan_dir(data, non_align) / "independent_meanImg.png"),
-        },
-        "seg": {},
-        "trace_curation": {},
-        "pickle_dir": {
-            "A": str(chan_dir(data, "A")),
-            "B": str(chan_dir(data, "B")),
-        },
-        "pickle_hint": (
-            "Open suite2p_temp / suite2p_anat (parent of plane0). "
-            "Leave trc_curation.pkl in DATA/ChanA|B beside those folders."
-        ),
-    }
-    for letter in LETTERS:
-        for method in METHODS:
-            plane = collected_plane(data, letter, method)
-            man["seg"][f"{letter}_{method}"] = str(plane)
-            man["trace_curation"][f"{letter}_{method}"] = str(plane.parent)
-    path = data / "MANIFEST.json"
-    path.write_text(json.dumps(man, indent=2), encoding="utf-8")
-    return path
-
-
-def run_seg_session(data: Path, mapping: dict, overwrite: bool) -> dict:
-    rec = {"output": str(data), "arms": {}}
-    for letter in LETTERS:
-        for method in METHODS:
-            plane = run_seg_arm(data, letter, method, mapping, overwrite)
-            rec["arms"][f"{letter}_{method}"] = str(plane)
-    rec["manifest"] = str(write_manifest(data, mapping))
-    rec["status"] = "ok"
-    return rec
-
-
 def run_tree(
     root: Path,
     *,
@@ -381,30 +291,53 @@ def run_tree(
     red_cell: str = "neuron",
     green_sensor: str | None = "G-Flamp",
     red_sensor: str | None = "jRGECO",
+    chan_a_cell: str | None = None,
+    chan_b_cell: str | None = None,
+    chan_a_sensor: str | None = None,
+    chan_b_sensor: str | None = None,
     do_mc: bool = True,
     do_seg: bool = True,
     overwrite: bool = False,
     inventory: bool = False,
     write_registered_tif: bool = False,
     min_nframes: int = 500,
+    on_session=None,
 ) -> list[dict]:
     root = Path(root)
-    mapping_from_emission(green_cell, red_cell)
+    letter_override = chan_a_cell is not None or chan_b_cell is not None
+    if letter_override:
+        mapping_from_cells(chan_a_cell, chan_b_cell)
+    else:
+        mapping_from_emission(green_cell, red_cell)
     sessions = discover_sessions(root, template)
     print(f"Found {len(sessions)} session(s) under {root}")
-    print(f"  emission: green={green_sensor}/{green_cell}  red={red_sensor}/{red_cell}")
+    if letter_override:
+        print(
+            f"  ChanA={chan_a_sensor or '?'}/{chan_a_cell}  "
+            f"ChanB={chan_b_sensor or '?'}/{chan_b_cell}  (PMT-letter override)"
+        )
+    else:
+        print(f"  emission: green={green_sensor}/{green_cell}  red={red_sensor}/{red_cell}")
     summary = []
     for session in sessions:
         data = data_root(session)
-        mapping = session_mapping(session, green_cell, red_cell)
+        if letter_override:
+            mapping = mapping_from_cells(chan_a_cell, chan_b_cell)
+        else:
+            mapping = session_mapping(session, green_cell, red_cell)
         rec = inspect_session(session, template, mapping, min_nframes=min_nframes)
         rec["data"] = str(data) if data else None
-        rec["sensors"] = session_sensors(session, green_sensor, red_sensor)
+        if chan_a_sensor is not None or chan_b_sensor is not None:
+            rec["sensors"] = {"A": chan_a_sensor, "B": chan_b_sensor}
+        else:
+            rec["sensors"] = session_sensors(session, green_sensor, red_sensor)
         rec["suite2p_temp"] = COLLECTED_FOLDERS["temporal"]
         rec["suite2p_anat"] = COLLECTED_FOLDERS["cyto3"]
         if inventory or rec["status"] != "ok":
             print(f"  {rec['status']:6} {session}  {rec.get('reason') or ''}")
             summary.append(rec)
+            if on_session is not None:
+                on_session(rec)
             continue
         try:
             if do_mc:
@@ -420,7 +353,7 @@ def run_tree(
                     rec["status"] = "failed"
                     rec["reason"] = "seg requested but MC data.bin missing"
                 else:
-                    seg = run_seg_session(data, mapping, overwrite)
+                    seg = run_seg_session(data, mapping, overwrite or bool(rec.get("mc_wrote")))
                     rec["seg"] = seg
                     rec["status"] = "ok"
         except Exception as exc:
@@ -429,6 +362,8 @@ def run_tree(
             print(f"  FAILED {session}: {exc}")
         summary.append(rec)
         print(f"  -> {rec.get('status')}  {session.name}")
+        if on_session is not None:
+            on_session(rec)
     summary_path = root / "collected_summary.json"
     try:
         summary_path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
@@ -442,7 +377,7 @@ def parse_args(argv=None):
     import argparse
 
     p = argparse.ArgumentParser(
-        description="Share-align MC then locked temporal + anatomical extraction."
+        description="mc_v2 registration, then locked temporal + anatomical extraction."
     )
     p.add_argument("--root", default=None, help="Session or parent tree to walk")
     p.add_argument("--gui", action="store_true", help="Open the initiator window")
@@ -456,10 +391,18 @@ def parse_args(argv=None):
     p.add_argument("--red-cell", default="neuron", choices=["neuron", "astrocyte"])
     p.add_argument("--green-sensor", default="G-Flamp")
     p.add_argument("--red-sensor", default="jRGECO")
+    p.add_argument("--chanA-cell", default=None, choices=["neuron", "astrocyte"],
+                   help="Override: cell type on ChanA (use with --chanB-cell)")
+    p.add_argument("--chanB-cell", default=None, choices=["neuron", "astrocyte"],
+                   help="Override: cell type on ChanB (use with --chanA-cell)")
+    p.add_argument("--chanA-sensor", default=None,
+                   help="Override: fluorophore on ChanA, e.g. G-Flamp")
+    p.add_argument("--chanB-sensor", default=None,
+                   help="Override: fluorophore on ChanB, e.g. jRGECO")
     p.add_argument(
         "--input-template",
         default=DEFAULT_INPUT_TIFF_TEMPLATE,
-        help="TIFF name with {letter}, default Chan{letter}_stk_defringed_v22.tif",
+        help="TIFF name with {letter}, default Chan{letter}_stk_defringed_v4.tif",
     )
     p.add_argument("--min-nframes", type=int, default=500,
                    help="Skip sessions shorter than this (wavelength tests)")
@@ -468,6 +411,9 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    if (args.chanA_cell is None) != (args.chanB_cell is None):
+        print("ERROR: --chanA-cell and --chanB-cell must be set together")
+        return 1
     if args.gui or args.root is None:
         from lab.pipeline.collected_gui import launch
 
@@ -482,6 +428,10 @@ def main(argv=None):
         red_cell=args.red_cell,
         green_sensor=args.green_sensor,
         red_sensor=args.red_sensor,
+        chan_a_cell=args.chanA_cell,
+        chan_b_cell=args.chanB_cell,
+        chan_a_sensor=args.chanA_sensor,
+        chan_b_sensor=args.chanB_sensor,
         do_mc=not args.skip_mc,
         do_seg=not args.skip_seg,
         overwrite=args.overwrite,

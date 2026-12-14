@@ -81,9 +81,8 @@ SENSOR_TO_CELL_TYPE = {
     "RCaMP": "neuron",
 }
 
-DEFAULT_INPUT_TIFF_TEMPLATE = "Chan{letter}_stk_defringed_v22.tif"
-# Defringe repo (2026-08-26+) writes that TIFF into DATA/ChanA|B/<subdir>/.
-# Older sessions may still have it directly in DATA/ChanA|B/.
+DEFAULT_INPUT_TIFF_TEMPLATE = "Chan{letter}_stk_defringed_v4.tif"
+# Defringe writes this TIFF into DATA/ChanA|B/defringe_v4/.
 DEFRINGED_V22_SUBDIR = "defringed_v22"
 
 
@@ -253,9 +252,10 @@ def apply_microscope_to_registration(cfg, start, align_override=None,
           f"align_channel={roles['neuron']}")
     return cfg
 
-# Default: estimate align_channel, apply those shifts to the other PMT.
-# Also estimate the non-align PMT independently: keep that meanImg as an
-# ROI-curation guide (residual fringes) and warn if its shifts disagree.
+# mc_v1: estimate the neuron PMT, apply those shifts to the other PMT.
+# Also estimate the other PMT independently and keep that mean as a guide.
+# mc_v2 is the trial that, on disagreed frames, keeps the shift from the
+# channel whose defringe_v4 removed_rms is lower. It is not this dict.
 REGISTRATION = {
     "output_folder": "suite2p_cellreg",
     "align_filter": "none",  # none | lowpass (lowpass = phasecorr weighting only)
@@ -278,6 +278,8 @@ REGISTRATION = {
         "denoised_cut.tif",
         "ChanA_stk.tif",
         "ChanB_stk.tif",
+        "ChanA_stk_defringed_v4.tif",
+        "ChanB_stk_defringed_v4.tif",
         "ChanA_stk_defringed_v21.tif",
         "ChanB_stk_defringed_v21.tif",
         "ChanA_stk_defringed_v22.tif",
@@ -486,13 +488,13 @@ def apply_temporal_cell_ops(ops, cell_type, um_per_px=None):
         px = SPATIAL_SCALE_PX[scale]
         print(
             f"  temporal {cell_type}: tau={cfg['tau']} s  "
-            f"{spat_um:.2f} µm → spatial_scale={scale} ({px} px @ {um:.3f} µm/px)"
+            f"{spat_um:.2f} um -> spatial_scale={scale} ({px} px @ {um:.3f} um/px)"
         )
     else:
         ops["spatial_scale"] = cfg["spatial_scale"]
         if spat_um and not um:
             print(
-                f"  WARNING: no µm/px; temporal {cell_type} spatial_scale="
+                f"  WARNING: no um/px; temporal {cell_type} spatial_scale="
                 f"{cfg['spatial_scale']} (lock-FOV fallback)"
             )
     return ops
@@ -514,16 +516,16 @@ def apply_anatomical_cell_ops(ops, cell_type, um_per_px=None):
         ops["diameter"] = diameter_px_from_um(diam_um, um)
         ops["diameter_um"] = float(diam_um)
         print(
-            f"  anatomical {cell_type}: {diam_um:.2f} µm → diameter="
-            f"{ops['diameter']} px @ {um:.3f} µm/px  "
+            f"  anatomical {cell_type}: {diam_um:.2f} um -> diameter="
+            f"{ops['diameter']} px @ {um:.3f} um/px  "
             f"flow={cfg['flow_threshold']}  model={cfg['pretrained_model']}"
         )
     else:
         ops["diameter"] = 0
         if diam_um and not um:
             print(
-                f"  WARNING: no µm/px; anatomical {cell_type} diameter auto "
-                f"(wanted {diam_um:.2f} µm)"
+                f"  WARNING: no um/px; anatomical {cell_type} diameter auto "
+                f"(wanted {diam_um:.2f} um)"
             )
         else:
             print(
