@@ -2,7 +2,8 @@
 
 Estimate ChanA and ChanB independently (the caller does that). On a frame
 where those shifts disagree and one channel's defringe_v4 ``removed_rms``
-is clearly higher, keep the other channel's shift for both movies.
+is clearly higher, keep the other channel's shift for both movies. Without
+a defringe record, ``shift_jumps`` gives the per-frame score instead.
 
 mc_v1 is not this function. mc_v1 copies the neuron channel's shift onto
 every frame.
@@ -54,6 +55,26 @@ def frame_qs(csv_path, frames, min_fraction: float = 0.10) -> tuple[list[float],
     return fy, fx
 
 
+def shift_jumps(off, window: int = 7, min_px: float = 1.0) -> np.ndarray:
+    """Per-frame distance (px) of a channel's shift from its own running median.
+
+    Stand-in for ``removed_rms`` when there is no defringe record. Real motion
+    is smooth over a few frames, and the median keeps genuine steps, so a
+    large value marks a short excursion such as a fringe pull. Excursions
+    longer than ``window // 2`` frames are absorbed by the median and not
+    flagged. Values under ``min_px`` count as 0.
+    """
+    from scipy.ndimage import median_filter
+
+    y = np.asarray(off["yoff"], dtype=np.float64)
+    x = np.asarray(off["xoff"], dtype=np.float64)
+    jy = y - median_filter(y, size=window, mode="nearest")
+    jx = x - median_filter(x, size=window, mode="nearest")
+    jump = np.hypot(jy, jx)
+    jump[jump < min_px] = 0.0
+    return jump
+
+
 def choose_shifts(
     off_a,
     off_b,
@@ -65,8 +86,10 @@ def choose_shifts(
 ) -> dict:
     """Per-frame shift for both channels.
 
+    ``rms_a`` / ``rms_b`` are per-frame badness scores: defringe
+    ``removed_rms``, or ``shift_jumps`` when there is no defringe record.
     A frame is eligible when the rounded shifts differ by at least
-    ``disagree_px`` and the larger ``removed_rms`` is at least
+    ``disagree_px`` and the larger score is at least
     ``rms_ratio`` times the smaller and at least that channel's median.
     On those frames the shift comes from the lower-rms channel. Every
     other frame keeps the neuron channel's shift (mc_v1).

@@ -44,6 +44,10 @@ session01\                              raw data folder from ThorImage
     ChanB\suite2p_temp\plane0\data.bin, ops.npy
 ```
 
+If mc_v2 ran in **Basic** mode (raw stacks, not defringed), the same files are under
+`DATA\mc_basic\` instead (`DATA\mc_basic\SOURCE.json`, `DATA\mc_basic\ChanX\suite2p_temp\...`).
+Choose the same input mode in this app.
+
 The cell types, frame rate and pixel size are read from `SOURCE.json`. If it is missing (e.g.
 the movie was registered by the older pipeline), the frame rate and pixel size are read from
 `Experiment.xml` in the raw data folder. The cell types can then only be inferred for the two
@@ -55,6 +59,8 @@ for any other microscope, set them with **Override**.
 1. **Data folder**: press **Browse...** and choose the folder. The app lists every session it
    found with its recorded cell types, frame rate and pixel size, and the state of each of the
    four results (ChanA/ChanB x temp/anat): `to do`, `done`, or `stale (movie is newer)`.
+   **Input mode**: **Defringed** (default) or **Basic**, matching the mode used in mc_v2.
+   Press **Find sessions** after changing it.
 2. **Cell types**: shown as recorded by motion correction. Tick **Override** only if a
    recording was labelled wrongly; your choice then applies to every session in the run.
 3. **Acquisition**: leave blank to use the recorded frame rate and pixel size. Fill them in
@@ -88,6 +94,8 @@ DATA\ChanX\suite2p_temp\plane0\   ROIs from temporal detection, added next to th
 DATA\ChanX\suite2p_anat\plane0\   ROIs from Cellpose cyto3
 ```
 
+In Basic mode these are under `DATA\mc_basic\` instead.
+
 Each `plane0` holds `ops.npy`, `stat.npy`, `F.npy`, `Fneu.npy`, `iscell.npy`, `spks.npy` and
 `data.bin`. The `data.bin` in `suite2p_anat` is a hardlink to the one in `suite2p_temp`: the
 same file on disk, so it takes no extra space. On drives without hardlinks it is copied
@@ -111,7 +119,7 @@ Useful for batches or for a full error log. The exe is a windowed program, so us
 Start-Process -Wait C:\Apps\Suite2pSegmentation\Suite2pSegmentation.exe -ArgumentList '--cli', 'D:\my_experiment'
 ```
 
-Optional flags: `--methods temporal` or `--methods cyto3` (default: both), `--chanA neuron
+Optional flags: `--mode defringed|basic` (default `defringed`), `--methods temporal` or `--methods cyto3` (default: both), `--chanA neuron
 --chanB astrocyte` (override the recorded cell types; give both), `--fs HZ`, `--um UM_PER_PX`,
 `--overwrite`. Everything is logged to `D:\my_experiment\segmentation_cli_log.txt`, including
 full error tracebacks.
@@ -138,6 +146,7 @@ moves. Both are faster afterwards.
 
 **"Found 0 motion-corrected session(s)".** Run the mc_v2 app on the folder first. Each
 session needs `suite2p_temp\plane0\data.bin` and `ops.npy` in both `ChanA` and `ChanB`.
+Check that **Input mode** matches the mode used in mc_v2.
 
 **"only one channel is motion-corrected, skipped".** One channel's motion correction is
 missing or did not finish. Rerun the mc_v2 app on that session with **Overwrite** ticked.

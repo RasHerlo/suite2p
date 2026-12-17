@@ -35,12 +35,15 @@ jobs:
         shell: pwsh
         timeout-minutes: 20
         run: |
-          python apps\mc_v2\make_test_session.py smoke
-          $p = Start-Process -Wait -PassThru apps\mc_v2\dist\Suite2pMcV2\Suite2pMcV2.exe -ArgumentList '--cli','smoke','--chanA','neuron','--chanB','astrocyte'
-          Get-Content smoke\mc_v2_cli_log.txt
-          if ($p.ExitCode -ne 0) { throw "Smoke test failed (exit $($p.ExitCode))" }
-          foreach ($L in 'A','B') {
-            if (-not (Test-Path "smoke\session01\DATA\Chan$L\suite2p_temp\plane0\data.bin")) { throw "Smoke test failed: no Chan$L data.bin" }
+          python apps\mc_v2\make_test_session.py smoke --basic
+          foreach ($mode in 'defringed','basic') {
+            $p = Start-Process -Wait -PassThru apps\mc_v2\dist\Suite2pMcV2\Suite2pMcV2.exe -ArgumentList '--cli','smoke','--chanA','neuron','--chanB','astrocyte','--mode',$mode
+            Get-Content smoke\mc_v2_cli_log.txt
+            if ($p.ExitCode -ne 0) { throw "Smoke test failed in $mode mode (exit $($p.ExitCode))" }
+            $out = if ($mode -eq 'basic') { 'smoke\session01\DATA\mc_basic' } else { 'smoke\session01\DATA' }
+            foreach ($L in 'A','B') {
+              if (-not (Test-Path "$out\Chan$L\suite2p_temp\plane0\data.bin")) { throw "Smoke test failed: no Chan$L data.bin in $mode mode" }
+            }
           }
 
       - name: Zip

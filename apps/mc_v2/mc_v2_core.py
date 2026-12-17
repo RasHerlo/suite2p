@@ -4,6 +4,10 @@ Runs the same code as ``lab/pipeline/run_collected.py`` (``lab.pipeline.collecte
 with the neuron / astrocyte channel chosen by the user instead of the microscope lookup.
 Writes the registration-only ``suite2p_temp/plane0`` that the segmentation app reads,
 plus ``SOURCE.json`` recording cell types, fs and µm/px.
+
+Two input modes. ``defringed``: defringe_v4 stacks, per-frame choice from
+``per_frame.csv``. ``basic``: raw ``DATA/ChanX/ChanX_stk.tif``, per-frame choice
+from each channel's shift jumps, outputs under ``DATA/mc_basic/``.
 """
 from __future__ import annotations
 
@@ -23,8 +27,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_TEMPLATE = "Chan{letter}_stk_defringed_v4.tif"
+BASIC_TEMPLATE = "Chan{letter}_stk.tif"
 CELL_TYPES = ("neuron", "astrocyte")
-SKIP_DIRS = {"independent_mc", "mc_runs", "suite2p_temp", "suite2p_anat"}
+SKIP_DIRS = {"independent_mc", "mc_runs", "suite2p_temp", "suite2p_anat", "mc_basic"}
 
 
 def _install_registration_only_suite2p():
@@ -76,11 +81,13 @@ from lab.configs.defaults import (  # noqa: E402
 from lab.pipeline.collected_mc import (  # noqa: E402
     COLLECTED_FOLDERS,
     LETTERS,
+    MODES,
     chan_dir,
     collected_plane,
     mc_cfg,
     mc_v2_already_done,
     mc_v2_marker,
+    mode_root,
     per_frame_csv,
     removed_rms_for,
     run_mc_v2,
@@ -88,7 +95,15 @@ from lab.pipeline.collected_mc import (  # noqa: E402
 from lab.pipeline.fringe_robust_register import find_input_tiff  # noqa: E402
 
 
-def find_tiff(data: Path, letter: str, template: str) -> Path | None:
+def input_name(template: str, mode: str) -> str:
+    return BASIC_TEMPLATE if mode == "basic" else template
+
+
+def find_tiff(data: Path, letter: str, template: str, mode: str = "defringed") -> Path | None:
+    if mode == "basic":
+        # Only the raw stack directly in ChanX/; never a defringed subfolder.
+        path = Path(data) / f"Chan{letter}" / BASIC_TEMPLATE.format(letter=letter)
+        return path if path.is_file() else None
     cfg = {"input_tiff_template": template, "input_tiff_names": ()}
     return find_input_tiff(Path(data) / f"Chan{letter}", cfg, letter=letter)
 
@@ -100,7 +115,8 @@ def tiff_nframes(path: Path) -> int:
         return int(len(tf.pages))
 
 
-def find_sessions(root: Path, template: str = DEFAULT_TEMPLATE) -> tuple[list[Path], list[Path]]:
+def find_sessions(root: Path, template: str = DEFAULT_TEMPLATE,
+                  mode: str = "defringed") -> tuple[list[Path], list[Path]]:
     """Folders holding ChanA/ and ChanB/. Returns (with both stacks, missing a stack)."""
     ready, incomplete = [], []
 
@@ -110,7 +126,10 @@ def find_sessions(root: Path, template: str = DEFAULT_TEMPLATE) -> tuple[list[Pa
     for dirpath, dirnames, _files in os.walk(Path(root), onerror=onerror):
         if "ChanA" in dirnames and "ChanB" in dirnames:
             data = Path(dirpath)
-            if all(find_tiff(data, letter, template) for letter in LETTERS):
+            if data.name in SKIP_DIRS:
+                dirnames[:] = []
+                continue
+            if all(find_tiff(data, letter, template, mode) for letter in LETTERS):
                 ready.append(data)
             else:
                 incomplete.append(data)
@@ -128,19 +147,21 @@ def microscope_mapping(data: Path) -> dict | None:
     return {info["neuron"]: "neuron", info["astrocyte"]: "astrocyte"}
 
 
-def inspect_session(data: Path, template: str = DEFAULT_TEMPLATE) -> dict:
+def inspect_session(data: Path, template: str = DEFAULT_TEMPLATE, mode: str = "defringed") -> dict:
     data = Path(data)
-    tifs = {letter: find_tiff(data, letter, template) for letter in LETTERS}
+    tifs = {letter: find_tiff(data, letter, template, mode) for letter in LETTERS}
     info = {
         "data": str(data),
+        "mode": mode,
+        "output_root": str(mode_root(data, mode)),
         "tiffs": {k: str(v) if v else None for k, v in tifs.items()},
         "nframes": {k: tiff_nframes(v) if v else None for k, v in tifs.items()},
         "per_frame_csv": {
-            k: bool(v and per_frame_csv(v).is_file()) for k, v in tifs.items()
+            k: bool(mode == "defringed" and v and per_frame_csv(v).is_file()) for k, v in tifs.items()
         },
         "acquisition": acquisition_from_xml(data),
         "microscope_mapping": microscope_mapping(data),
-        "mc_done": mc_v2_already_done(data),
+        "mc_done": mc_v2_already_done(mode_root(data, mode)),
     }
     return info
 
@@ -154,10 +175,13 @@ def describe(info: dict) -> str:
     rig = info["microscope_mapping"]
     rig_s = f"  rig: ChanA={rig['A']}, ChanB={rig['B']}" if rig else ""
     done = "  [MC already done]" if info["mc_done"] else ""
+    evidence = (
+        "evidence: shift jumps" if info.get("mode") == "basic"
+        else f"per_frame.csv A/B={'yes' if csv['A'] else 'no'}/{'yes' if csv['B'] else 'no'}"
+    )
     return (
         f"{info['data']}\n"
-        f"    frames A/B={n['A']}/{n['B']}  per_frame.csv A/B="
-        f"{'yes' if csv['A'] else 'no'}/{'yes' if csv['B'] else 'no'}  {xml}{rig_s}{done}"
+        f"    frames A/B={n['A']}/{n['B']}  {evidence}  {xml}{rig_s}{done}"
     )
 
 
@@ -200,16 +224,26 @@ def _record_in_ops(data: Path, mapping: dict, acq: dict) -> None:
 def run_session(data: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE,
                 fs: float | None = None, um_per_px: float | None = None,
                 overwrite: bool = False, write_registered_tif: bool = False,
-                drop_extra_chanb: bool = False, allow_mc_v1: bool = False) -> dict:
+                drop_extra_chanb: bool = False, allow_mc_v1: bool = False,
+                mode: str = "defringed") -> dict:
+    """``data`` is the folder holding ChanA/ and ChanB/; outputs go to ``mode_root(data, mode)``."""
     data = Path(data)
     mapping = check_mapping(mapping)
-    info = inspect_session(data, template)
+    basic = mode == "basic"
+    name = input_name(template, mode)
+    info = inspect_session(data, template, mode)
+    out = Path(info["output_root"])
     tifs = {L: Path(info["tiffs"][L]) for L in LETTERS if info["tiffs"][L]}
     if len(tifs) != 2:
-        raise FileNotFoundError(f"missing {template} under ChanA or ChanB")
+        raise FileNotFoundError(f"missing {name} under ChanA or ChanB")
     na, nb = info["nframes"]["A"], info["nframes"]["B"]
     use_nframes = None
     if na != nb:
+        if basic:
+            raise ValueError(
+                f"ChanA has {na} frames and ChanB has {nb}. Rebuild Chan*_stk.tif with the "
+                "stacking app so both channels have the same frames."
+            )
         if drop_extra_chanb and nb == na + 1:
             use_nframes = na
             print(f"  ChanB has one extra frame ({nb} vs {na}); using the first {na} frames")
@@ -221,8 +255,8 @@ def run_session(data: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE,
         acq = resolve_acquisition(info["acquisition"], fs, um_per_px)
     except ValueError as exc:
         problems.append(str(exc))
-    rms = removed_rms_for(tifs)
-    if rms is None and not allow_mc_v1:
+    rms = None if basic else removed_rms_for(tifs)
+    if not basic and rms is None and not allow_mc_v1:
         missing = [str(per_frame_csv(t)) for t in tifs.values() if not per_frame_csv(t).is_file()]
         problems.append(
             "mc_v2 needs the defringe per_frame.csv next to each stack; missing "
@@ -231,36 +265,41 @@ def run_session(data: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE,
         )
     if problems:
         raise ValueError(" | ".join(problems))
-    rule = "mc_v2" if rms is not None else "mc_v1"
-    if not overwrite and mc_v2_already_done(data):
-        print(f"  skip: motion correction already done in {data} (enable Overwrite to redo)")
-        return {"data": str(data), "status": "skipped"}
+    rule = "mc_v2_jumps" if basic else ("mc_v2" if rms is not None else "mc_v1")
+    if not overwrite and mc_v2_already_done(out):
+        print(f"  skip: motion correction already done in {out} (enable Overwrite to redo)")
+        return {"data": str(data), "mode": mode, "status": "skipped"}
 
     rig = info["microscope_mapping"]
     if rig and rig != mapping:
         print(f"  NOTE: Experiment.xml rig default is ChanA={rig['A']}, ChanB={rig['B']}; "
               f"using your choice ChanA={mapping['A']}, ChanB={mapping['B']}")
     cfg = apply_microscope_to_registration(
-        mc_cfg(template, mapping, write_registered_tif=write_registered_tif),
+        mc_cfg(name, mapping, write_registered_tif=write_registered_tif),
         data,
         channel_cell_types=mapping,
     )
     neuron = cfg["align_channel"]
+    protocols = {
+        "mc_v2": "mc_v2: neuron shift on both movies, except frames where the "
+                 "estimates disagree and the neuron removed_rms is clearly worse",
+        "mc_v2_jumps": "mc_v2_jumps (basic mode, stacks not defringed): neuron shift on both "
+                       "movies, except frames where the estimates disagree and the neuron "
+                       "shift jumps clearly more from its neighbouring frames",
+        "mc_v1": "mc_v1: neuron shift on both movies on every frame (no defringe per_frame.csv)",
+    }
     source = {
+        "mode": mode,
         "input_data": str(data),
-        "input_template": template,
+        "output_root": str(out),
+        "input_template": name,
         "tiffs": info["tiffs"],
         "nframes": info["nframes"],
         "acquisition": acq,
         "cell_type_by_channel": mapping,
         "align_channel": neuron,
         "rule": rule,
-        "protocol": (
-            "mc_v2: neuron shift on both movies, except frames where the "
-            "estimates disagree and the neuron removed_rms is clearly worse"
-            if rule == "mc_v2" else
-            "mc_v1: neuron shift on both movies on every frame (no defringe per_frame.csv)"
-        ),
+        "protocol": protocols[rule],
         "suite2p_temp": COLLECTED_FOLDERS["temporal"],
         "suite2p_anat": COLLECTED_FOLDERS["cyto3"],
         "written_by": "apps/mc_v2",
@@ -268,46 +307,55 @@ def run_session(data: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE,
     if use_nframes is not None:
         source["use_nframes"] = use_nframes
     print(f"\n######## {rule} {data} ########")
+    if basic:
+        print(f"  basic mode: inputs not defringed; outputs in {out}")
     print(f"  neuron=Chan{neuron}  fs={acq['fs']:.3f} Hz  um/px={acq['um_per_px']:.3f} ({acq['source']})")
-    mc_v2_marker(data).unlink(missing_ok=True)
-    (data / "SOURCE.json").write_text(json.dumps(source, indent=2, default=str), encoding="utf-8")
-    record = run_mc_v2(data, tifs, cfg, overwrite, use_nframes=use_nframes, rms=None if rule == "mc_v1" else rms)
-    _record_in_ops(data, mapping, acq)
+    out.mkdir(parents=True, exist_ok=True)
+    mc_v2_marker(out).unlink(missing_ok=True)
+    (out / "SOURCE.json").write_text(json.dumps(source, indent=2, default=str), encoding="utf-8")
+    record = run_mc_v2(out, tifs, cfg, overwrite, use_nframes=use_nframes,
+                       rms=rms if rule == "mc_v2" else None, use_shift_jumps=basic)
+    _record_in_ops(out, mapping, acq)
     try:
         from lab.pipeline.compare_mc_channels import compare
-        compare(data, out_path=data / "compare_AB.png")
+        compare(out, out_path=out / "compare_AB.png")
     except Exception as exc:  # noqa: BLE001
         print(f"  compare_AB skipped: {exc}")
     other = "B" if neuron == "A" else "A"
-    warn = chan_dir(data, other) / "SHIFT_AGREEMENT_WARNING.txt"
+    warn = chan_dir(out, other) / "SHIFT_AGREEMENT_WARNING.txt"
     if warn.exists():
         print(f"  WARNING: see {warn}")
     for letter in LETTERS:
-        print(f"  Chan{letter} ({mapping[letter]}): {collected_plane(data, letter, 'temporal')}")
+        print(f"  Chan{letter} ({mapping[letter]}): {collected_plane(out, letter, 'temporal')}")
     return {
         "data": str(data),
+        "mode": mode,
         "status": "ok",
         "rule": rule,
         "record": record,
-        "data_bin": {L: str(collected_plane(data, L, "temporal") / "data.bin") for L in LETTERS},
+        "data_bin": {L: str(collected_plane(out, L, "temporal") / "data.bin") for L in LETTERS},
         "shift_warning": warn.exists(),
     }
 
 
-def run_tree(root: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE, **kwargs) -> list[dict]:
+def run_tree(root: Path, *, mapping: dict, template: str = DEFAULT_TEMPLATE,
+             mode: str = "defringed", **kwargs) -> list[dict]:
     root = Path(root)
     mapping = check_mapping(mapping)
-    ready, incomplete = find_sessions(root, template)
-    print(f"Found {len(ready)} session(s) under {root}")
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    name = input_name(template, mode)
+    ready, incomplete = find_sessions(root, template, mode)
+    print(f"Found {len(ready)} session(s) under {root} ({mode} mode)")
     for data in incomplete:
-        print(f"  skip (missing {template} in ChanA or ChanB): {data}")
+        print(f"  skip (missing {name} in ChanA or ChanB): {data}")
     summary = []
     for data in ready:
         try:
-            rec = run_session(data, mapping=mapping, template=template, **kwargs)
+            rec = run_session(data, mapping=mapping, template=template, mode=mode, **kwargs)
         except Exception as exc:  # noqa: BLE001
             print(f"  FAILED {data}: {exc}")
-            rec = {"data": str(data), "status": "failed", "reason": str(exc)}
+            rec = {"data": str(data), "mode": mode, "status": "failed", "reason": str(exc)}
         summary.append(rec)
     n_ok = sum(r["status"] == "ok" for r in summary)
     n_skip = sum(r["status"] == "skipped" for r in summary)

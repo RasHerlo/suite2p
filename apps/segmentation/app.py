@@ -49,7 +49,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Suite2p Segmentation (suite2p_temp + suite2p_anat)")
-        self.geometry("760x660")
+        self.geometry("760x690")
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         pad = {"padx": 6, "pady": 3}
@@ -60,12 +60,20 @@ class App(tk.Tk):
         self.root_var = tk.StringVar()
         ttk.Entry(f, textvariable=self.root_var, width=62).grid(row=0, column=1, **pad)
         ttk.Button(f, text="Browse...", command=self.pick_root).grid(row=0, column=2, **pad)
+        ttk.Label(f, text="Input mode").grid(row=1, column=0, sticky="w", **pad)
+        self.mode_var = tk.StringVar(value="defringed")
+        m = ttk.Frame(f)
+        m.grid(row=1, column=1, sticky="w", **pad)
+        for value, text in (("defringed", "Defringed (DATA/ChanX)"),
+                            ("basic", "Basic (DATA/mc_basic/ChanX)")):
+            ttk.Radiobutton(m, text=text, value=value, variable=self.mode_var).pack(side="left", padx=(0, 12))
         ttk.Button(f, text="Find sessions", command=self.find).grid(row=1, column=2, **pad)
         ttk.Label(
             f, foreground="#555", wraplength=560,
             text="Searches the folder for ChanA/ + ChanB/ pairs that already hold "
-                 "suite2p_temp/plane0/data.bin from the mc_v2 app.",
-        ).grid(row=1, column=0, columnspan=2, sticky="w", **pad)
+                 "suite2p_temp/plane0/data.bin from the mc_v2 app, in the same input mode "
+                 "that was used for motion correction.",
+        ).grid(row=2, column=0, columnspan=3, sticky="w", **pad)
 
         c = ttk.LabelFrame(self, text="Cell types (default: what motion correction recorded)")
         c.pack(fill="x", **pad)
@@ -186,9 +194,11 @@ class App(tk.Tk):
         if root is None:
             return
 
+        mode = self.mode_var.get()
+
         def work():
-            sessions = core.find_sessions(root)
-            print(f"\nFound {len(sessions)} motion-corrected session(s) under {root}\n")
+            sessions = core.find_sessions(root, mode)
+            print(f"\nFound {len(sessions)} motion-corrected session(s) under {root} ({mode} mode)\n")
             mappings = []
             for data in sessions:
                 print(core.describe(data) + "\n")
@@ -219,8 +229,8 @@ class App(tk.Tk):
             messagebox.showwarning("Detection", "Tick at least one detection.")
             return
         mapping = {L: self.cell[L].get() for L in core.LETTERS} if self.override_cells.get() else None
-        kwargs = dict(mapping=mapping, fs=fs, um_per_px=um, methods=methods,
-                      overwrite=self.overwrite.get())
+        kwargs = dict(mode=self.mode_var.get(), mapping=mapping, fs=fs, um_per_px=um,
+                      methods=methods, overwrite=self.overwrite.get())
 
         def work():
             summary = core.run_tree(root, **kwargs)
@@ -235,6 +245,7 @@ def _cli(argv):
     p.add_argument("--cli", required=True, metavar="ROOT")
     p.add_argument("--chanA", choices=("neuron", "astrocyte"), default=None)
     p.add_argument("--chanB", choices=("neuron", "astrocyte"), default=None)
+    p.add_argument("--mode", choices=("defringed", "basic"), default="defringed")
     p.add_argument("--fs", type=float, default=None)
     p.add_argument("--um", type=float, default=None)
     p.add_argument("--methods", default="temporal,cyto3")
@@ -251,6 +262,7 @@ def _cli(argv):
         try:
             summary = core.run_tree(
                 root,
+                mode=a.mode,
                 mapping={"A": a.chanA, "B": a.chanB} if a.chanA else None,
                 fs=a.fs, um_per_px=a.um,
                 methods=tuple(m.strip() for m in a.methods.split(",") if m.strip()),

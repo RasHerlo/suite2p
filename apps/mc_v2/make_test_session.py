@@ -1,11 +1,12 @@
 """Write a small synthetic ThorImage-style session for smoke tests.
 
-    python apps/mc_v2/make_test_session.py OUT_ROOT [--frames 300] [--size 128] [--no-csv] [--no-xml]
+    python apps/mc_v2/make_test_session.py OUT_ROOT [--frames 300] [--size 128] [--no-csv] [--no-xml] [--basic]
 
 Layout (what the defringe app delivers)::
 
     OUT_ROOT/session01/Experiment.xml
     OUT_ROOT/session01/DATA/ChanA|B/defringe_v4/Chan*_stk_defringed_v4.tif + per_frame.csv
+    OUT_ROOT/session01/DATA/ChanA|B/Chan*_stk.tif          with --basic (same movie)
 """
 from __future__ import annotations
 
@@ -50,6 +51,7 @@ def main(argv=None):
     p.add_argument("--size", type=int, default=128)
     p.add_argument("--no-csv", action="store_true")
     p.add_argument("--no-xml", action="store_true")
+    p.add_argument("--basic", action="store_true", help="also write the raw ChanX/ChanX_stk.tif")
     a = p.parse_args(argv)
     rng = np.random.default_rng(0)
     session = Path(a.out) / "session01"
@@ -61,8 +63,10 @@ def main(argv=None):
         folder = session / "DATA" / f"Chan{letter}" / "defringe_v4"
         folder.mkdir(parents=True, exist_ok=True)
         own = [(y + 5, x) if letter == "A" and t in bad else (y, x) for t, (y, x) in enumerate(shifts)]
-        tifffile.imwrite(folder / f"Chan{letter}_stk_defringed_v4.tif",
-                         _movie(rng, a.frames, a.size, n_cells, own))
+        mov = _movie(rng, a.frames, a.size, n_cells, own)
+        tifffile.imwrite(folder / f"Chan{letter}_stk_defringed_v4.tif", mov)
+        if a.basic:
+            tifffile.imwrite(folder.parent / f"Chan{letter}_stk.tif", mov)
         if not a.no_csv:
             rms = rng.gamma(4.0, 0.25, a.frames)
             if letter == "A":

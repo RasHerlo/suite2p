@@ -2,8 +2,9 @@
 
 Runs the same code as ``lab/pipeline/run_collected.py`` (``lab.pipeline.collected_seg``).
 Input per channel is ``DATA/ChanX/suite2p_temp/plane0/{data.bin, ops.npy}`` from the
-mc_v2 app (or the collected pipeline). Cell types, fs and µm/px come from
-``DATA/SOURCE.json``, else Experiment.xml, unless the user overrides them.
+mc_v2 app (or the collected pipeline); in basic mode the same tree under
+``DATA/mc_basic/``. Cell types, fs and µm/px come from ``SOURCE.json`` in that
+tree, else Experiment.xml, unless the user overrides them.
 """
 from __future__ import annotations
 
@@ -40,11 +41,11 @@ def _ensure_suite2p_version():
 _ensure_suite2p_version()
 
 from lab.configs.defaults import acquisition_from_xml, microscope_for_path  # noqa: E402
-from lab.pipeline.collected_mc import LETTERS, collected_plane  # noqa: E402
+from lab.pipeline.collected_mc import BASIC_FOLDER, LETTERS, MODES, collected_plane  # noqa: E402
 
 CELL_TYPES = ("neuron", "astrocyte")
 METHOD_LABELS = {"temporal": "suite2p_temp (temporal)", "cyto3": "suite2p_anat (Cellpose cyto3)"}
-SKIP_DIRS = {"independent_mc", "mc_runs", "suite2p_temp", "suite2p_anat"}
+SKIP_DIRS = {"independent_mc", "mc_runs", "suite2p_temp", "suite2p_anat", BASIC_FOLDER}
 
 
 def has_movie(data: Path, letter: str) -> bool:
@@ -52,8 +53,13 @@ def has_movie(data: Path, letter: str) -> bool:
     return (plane / "data.bin").is_file() and (plane / "ops.npy").is_file()
 
 
-def find_sessions(root: Path) -> list[Path]:
-    """Folders whose ChanA/ and ChanB/ both hold a registered suite2p_temp movie."""
+def find_sessions(root: Path, mode: str = "defringed") -> list[Path]:
+    """Folders whose ChanA/ and ChanB/ both hold a registered suite2p_temp movie.
+
+    Basic mode returns ``DATA/mc_basic`` for each ``DATA`` that has one.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     found = []
 
     def onerror(err):
@@ -62,6 +68,11 @@ def find_sessions(root: Path) -> list[Path]:
     for dirpath, dirnames, _files in os.walk(Path(root), onerror=onerror):
         if "ChanA" in dirnames and "ChanB" in dirnames:
             data = Path(dirpath)
+            if mode == "basic" and data.name != BASIC_FOLDER:
+                data = data / BASIC_FOLDER
+            elif mode == "defringed" and data.name == BASIC_FOLDER:
+                dirnames[:] = []
+                continue
             if all(has_movie(data, letter) for letter in LETTERS):
                 found.append(data)
             elif any(has_movie(data, letter) for letter in LETTERS):
@@ -155,10 +166,10 @@ def run_session(data: Path, *, mapping: dict | None = None, fs: float | None = N
     return rec
 
 
-def run_tree(root: Path, **kwargs) -> list[dict]:
+def run_tree(root: Path, mode: str = "defringed", **kwargs) -> list[dict]:
     root = Path(root)
-    sessions = find_sessions(root)
-    print(f"Found {len(sessions)} motion-corrected session(s) under {root}")
+    sessions = find_sessions(root, mode)
+    print(f"Found {len(sessions)} motion-corrected session(s) under {root} ({mode} mode)")
     summary = []
     for data in sessions:
         try:

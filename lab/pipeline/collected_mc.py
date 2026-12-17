@@ -28,10 +28,20 @@ from lab.pipeline.fringe_robust_register import (
     process_tiff,
     run_independent_nonalign,
 )
-from lab.pipeline.mc_v2 import choose_shifts, load_removed_rms, offsets_for_apply
+from lab.pipeline.mc_v2 import choose_shifts, load_removed_rms, offsets_for_apply, shift_jumps
 
 LETTERS = ("A", "B")
 COLLECTED_FOLDERS = SEG_EVAL["collected_folders"]
+MODES = ("defringed", "basic")
+# Basic mode (stacks not defringed) writes the same tree under DATA/mc_basic/,
+# so it never overwrites a defringed run.
+BASIC_FOLDER = "mc_basic"
+
+
+def mode_root(data: Path, mode: str) -> Path:
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    return Path(data) / BASIC_FOLDER if mode == "basic" else Path(data)
 
 
 def chan_dir(data: Path, letter: str) -> Path:
@@ -93,11 +103,14 @@ def estimate_independent(tif: Path, out_dir: Path, letter: str, cfg: dict, overw
 
 
 def run_mc_v2(data: Path, tifs: dict, cfg: dict, overwrite: bool,
-              use_nframes: int | None = None, rms: dict | None = None) -> dict:
+              use_nframes: int | None = None, rms: dict | None = None,
+              use_shift_jumps: bool = False) -> dict:
     """Estimate both channels, choose one shift per frame, apply it to both movies.
 
-    With ``rms=None`` (no defringe ``per_frame.csv``) every frame keeps the
-    neuron channel's shift, i.e. the mc_v1 rule.
+    ``data`` is where outputs go; ``tifs`` may live elsewhere. With
+    ``rms=None`` (no defringe ``per_frame.csv``) every frame keeps the neuron
+    channel's shift (mc_v1), unless ``use_shift_jumps`` scores each channel
+    by its own shift jumps instead (mc_v2_jumps).
     """
     data = Path(data)
     neuron = str(cfg.get("align_channel", "A")).upper()
@@ -109,12 +122,17 @@ def run_mc_v2(data: Path, tifs: dict, cfg: dict, overwrite: bool,
         )
         for letter in LETTERS
     }
-    rule = "mc_v2" if rms is not None else "mc_v1"
-    if rms is None:
+    if rms is not None:
+        rule, evidence = "mc_v2", "removed_rms (defringe per_frame.csv)"
+        if limit is not None:
+            rms = {letter: np.asarray(rms[letter])[:limit] for letter in LETTERS}
+    elif use_shift_jumps:
+        rule, evidence = "mc_v2_jumps", "shift jumps (distance from own 7-frame running median)"
+        rms = {letter: shift_jumps(estimates[letter]) for letter in LETTERS}
+    else:
+        rule, evidence = "mc_v1", None
         n = len(np.asarray(estimates[neuron]["yoff"]))
         rms = {letter: np.ones(n) for letter in LETTERS}
-    elif limit is not None:
-        rms = {letter: np.asarray(rms[letter])[:limit] for letter in LETTERS}
     choice = choose_shifts(estimates["A"], estimates["B"], rms["A"], rms["B"], neuron)
     apply_off = offsets_for_apply(estimates["A"], estimates["B"], choice)
     n_switch = int((choice["source"] != neuron).sum())
@@ -146,6 +164,7 @@ def run_mc_v2(data: Path, tifs: dict, cfg: dict, overwrite: bool,
     )
     record = {
         "rule": rule,
+        "evidence": evidence,
         "neuron": neuron,
         "n_frames": int(choice["source"].size),
         "n_disagree": int(choice["disagree"].sum()),
@@ -166,6 +185,8 @@ def run_mc_v2(data: Path, tifs: dict, cfg: dict, overwrite: bool,
         clear=choice["clear"],
         yoff=choice["yoff"],
         xoff=choice["xoff"],
+        score_A=np.asarray(rms["A"], dtype=np.float64),
+        score_B=np.asarray(rms["B"], dtype=np.float64),
     )
     mc_v2_marker(data).write_text(json.dumps(record, indent=2), encoding="utf-8")
     return record
